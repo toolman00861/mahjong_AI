@@ -11,3 +11,4 @@ __pycache__/
 *.tar
 models/final_rl_it40.pth
 models/*_with_opt.pth
+third_party/Akagi/

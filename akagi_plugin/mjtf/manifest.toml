@@ -1,0 +1,29 @@
+manifest_version = 1
+
+[bot]
+name            = "mjtf"
+display         = "MJTF Transformer (40M)"
+description     = "Custom 40M TileTransformer (SL+PPO) via local HTTP inference server (Docker / WSL2)."
+version         = "0.1.0"
+supported_modes = ["4p"]
+
+[settings.server_url]
+type    = "string"
+label   = "Inference server URL"
+default = "http://127.0.0.1:18765"
+help    = "Address of mjtf/serve_akagi.py running in Docker, WSL2, or a remote Linux host."
+
+[settings.tonpuu]
+type    = "bool"
+label   = "East-only (Tonpuu) mode"
+default = false
+help    = "Enable only when playing East-only games (default: Hanchan)."
+
+[settings.top_k]
+type    = "int"
+label   = "HUD top-K candidates"
+default = 5
+help    = "Number of top actions to display in Akagi's Bot Show HUD card."
+min     = 1
+max     = 10
+step    = 1

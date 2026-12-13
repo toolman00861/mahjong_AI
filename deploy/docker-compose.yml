@@ -1,0 +1,14 @@
+services:
+  mjtf-infer:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.infer
+    container_name: mjtf-akagi-infer
+    ports:
+      - "127.0.0.1:18765:18765"
+    volumes:
+      - ..:/app:ro
+    environment:
+      - MJTF_CKPT=/app/models/final_rl_it40.pth
+      - MJTF_THREADS=4
+    restart: unless-stopped
