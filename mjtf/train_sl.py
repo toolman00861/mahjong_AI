@@ -138,58 +138,113 @@ def main():
     cmodel = torch.compile(model) if cfg.get('compile', True) else model
     tb = SummaryWriter(f'{rdir}/tb')
     best = json.load(open(f'{rdir}/best.json')) if os.path.exists(f'{rdir}/best.json') else {'acc_all': 0}
+    n_params = param_count(model)
+    snap_every = int(cfg.get('snapshot_every', 0))
+    snap_dir = f'{rdir}/snapshots'
+    if snap_every > 0:
+        os.makedirs(snap_dir, exist_ok=True)
+    latest_ck = f'{rdir}/latest.pth'
+    status_path = f'{rdir}/status.json'
+    started_at = time.time()
+    last_train = None
+    last_eval = None
+    def write_status(state, error=None):
+        now = time.time()
+        sps = (last_train or {}).get('sps', 0)
+        rem_samples = max(0, total - step) * cfg['batch_size']
+        eta_min = round(rem_samples / sps / 60, 1) if sps and sps > 0 else None
+        payload = {
+            'run': run,
+            'state': state,
+            'pid': os.getpid(),
+            'step': step,
+            'total': total,
+            'progress_pct': round(100.0 * step / max(total, 1), 2),
+            'params': n_params,
+            'started_at': started_at,
+            'updated_at': now,
+            'updated_str': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now)),
+            'eta_min': eta_min,
+            'last_train': last_train,
+            'last_eval': last_eval,
+            'best': best,
+            'error': error,
+        }
+        tmp = status_path + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp, status_path)
+    write_status('starting')
     t0 = time.time(); acc_n = 0; acc_c = 0; agg = {}; samples = 0
     model.train()
     val_limit_hits = 0
-    while step < total:
-        pass_start = step
-        for batch in dl:
-            for g in opt.param_groups: g['lr'] = lr_at(step)
-            loss, parts, correct, multi, act = compute_loss(cmodel, batch, dev, cfg)
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f'Non-finite training loss at step {step}: {parts}')
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.get('clip', 1.0))
-            opt.step()
-            step += 1; samples += act.shape[0]
-            for k, v in parts.items(): agg[k] = agg.get(k, 0) + v
-            acc_c += correct[multi].sum().item(); acc_n += multi.sum().item()
-            if step % cfg.get('log_every', 100) == 0:
-                dt = time.time() - t0
-                msg = {k: round(v / cfg.get('log_every', 100), 4) for k, v in agg.items()}
-                msg.update(step=step, acc=round(acc_c / max(acc_n, 1), 4), lr=lr_at(step), gn=round(gn.item(), 3),
-                           sps=round(samples / dt))
-                print(json.dumps(msg), flush=True)
-                for k, v in msg.items(): tb.add_scalar(f'train/{k}', v, step)
-                agg = {}; acc_c = acc_n = 0; samples = 0; t0 = time.time()
-            if step % cfg.get('save_every', 2000) == 0 or step >= total:
-                torch.save({'model': model.state_dict(), 'opt': opt.state_dict(), 'step': step, 'cfg': cfg}, ck + '.tmp')
-                os.replace(ck + '.tmp', ck)
-            if step % cfg.get('eval_every', 10000) == 0 or step >= total:
-                vdl = DataLoader(vds, batch_size=1024, num_workers=3, collate_fn=collate)
-                res = evaluate(cmodel, vdl, dev, cfg, cfg.get('eval_batches', 150))
-                res['step'] = step
-                print('EVAL', json.dumps(res), flush=True)
-                for k, v in res.items(): tb.add_scalar(f'val/{k}', v, step)
-                with open(f'{rdir}/eval.jsonl', 'a') as f: f.write(json.dumps(res) + '\n')
-                if res['acc_all'] > best['acc_all']:
-                    best = res
-                    torch.save({'model': model.state_dict(), 'step': step, 'cfg': cfg}, f'{rdir}/best.pth')
-                    json.dump(best, open(f'{rdir}/best.json', 'w'))
-                limits = cfg.get('val_loss_limits', {})
-                exceeded = {k: res.get(k) for k, limit in limits.items()
-                            if k not in res or not math.isfinite(res[k]) or res[k] > limit}
-                val_limit_hits = val_limit_hits + 1 if exceeded else 0
-                if val_limit_hits >= cfg.get('val_limit_patience', 3):
-                    raise RuntimeError(f'VALIDATION_GUARD_STOP step={step}: {exceeded}; checkpoint preserved')
-                t0 = time.time(); samples = 0
-            if step >= total: break
-        else:
-            if step == pass_start:
-                raise RuntimeError('Training dataset yielded no full batches')
-            ds.seed += 1
-    print('TRAIN_DONE', flush=True)
+    try:
+        while step < total:
+            pass_start = step
+            for batch in dl:
+                for g in opt.param_groups: g['lr'] = lr_at(step)
+                loss, parts, correct, multi, act = compute_loss(cmodel, batch, dev, cfg)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f'Non-finite training loss at step {step}: {parts}')
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.get('clip', 1.0))
+                opt.step()
+                step += 1; samples += act.shape[0]
+                for k, v in parts.items(): agg[k] = agg.get(k, 0) + v
+                acc_c += correct[multi].sum().item(); acc_n += multi.sum().item()
+                if step % cfg.get('log_every', 100) == 0:
+                    dt = time.time() - t0
+                    msg = {k: round(v / cfg.get('log_every', 100), 4) for k, v in agg.items()}
+                    msg.update(step=step, acc=round(acc_c / max(acc_n, 1), 4), lr=lr_at(step), gn=round(gn.item(), 3),
+                               sps=round(samples / max(dt, 1e-6)))
+                    print(json.dumps(msg), flush=True)
+                    with open(f'{rdir}/train.jsonl', 'a') as f: f.write(json.dumps(msg) + '\n')
+                    for k, v in msg.items(): tb.add_scalar(f'train/{k}', v, step)
+                    last_train = msg
+                    write_status('running')
+                    agg = {}; acc_c = acc_n = 0; samples = 0; t0 = time.time()
+                if step % cfg.get('save_every', 2000) == 0 or step >= total:
+                    torch.save({'model': model.state_dict(), 'opt': opt.state_dict(), 'step': step, 'cfg': cfg}, ck + '.tmp')
+                    os.replace(ck + '.tmp', ck)
+                    torch.save({'model': model.state_dict(), 'step': step, 'cfg': cfg}, latest_ck + '.tmp')
+                    os.replace(latest_ck + '.tmp', latest_ck)
+                    write_status('running')
+                if snap_every > 0 and (step % snap_every == 0 or step >= total):
+                    sp = f'{snap_dir}/step_{step:06d}.pth'
+                    torch.save({'model': model.state_dict(), 'step': step, 'cfg': cfg}, sp + '.tmp')
+                    os.replace(sp + '.tmp', sp)
+                if step % cfg.get('eval_every', 10000) == 0 or step >= total:
+                    vdl = DataLoader(vds, batch_size=1024, num_workers=3, collate_fn=collate)
+                    res = evaluate(cmodel, vdl, dev, cfg, cfg.get('eval_batches', 150))
+                    res['step'] = step
+                    print('EVAL', json.dumps(res), flush=True)
+                    for k, v in res.items(): tb.add_scalar(f'val/{k}', v, step)
+                    with open(f'{rdir}/eval.jsonl', 'a') as f: f.write(json.dumps(res) + '\n')
+                    last_eval = res
+                    if res['acc_all'] > best['acc_all']:
+                        best = res
+                        torch.save({'model': model.state_dict(), 'step': step, 'cfg': cfg}, f'{rdir}/best.pth.tmp')
+                        os.replace(f'{rdir}/best.pth.tmp', f'{rdir}/best.pth')
+                        json.dump(best, open(f'{rdir}/best.json', 'w'))
+                    write_status('running')
+                    limits = cfg.get('val_loss_limits', {})
+                    exceeded = {k: res.get(k) for k, limit in limits.items()
+                                if k not in res or not math.isfinite(res[k]) or res[k] > limit}
+                    val_limit_hits = val_limit_hits + 1 if exceeded else 0
+                    if val_limit_hits >= cfg.get('val_limit_patience', 3):
+                        raise RuntimeError(f'VALIDATION_GUARD_STOP step={step}: {exceeded}; checkpoint preserved')
+                    t0 = time.time(); samples = 0
+                if step >= total: break
+            else:
+                if step == pass_start:
+                    raise RuntimeError('Training dataset yielded no full batches')
+                ds.seed += 1
+        write_status('done')
+        print('TRAIN_DONE', flush=True)
+    except Exception as ex:
+        write_status('error', error=str(ex))
+        raise
 
 if __name__ == '__main__':
     main()
