@@ -1,4 +1,4 @@
-import os, sys, time, glob, math, json, argparse, random
+import os, sys, time, glob, math, json, argparse, random, shutil
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -92,10 +92,30 @@ def evaluate(model, loader, dev, cfg, max_batches):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--cfg', required=True)
+    ap.add_argument('--sync-dir', default=None, help='Optional directory (e.g. Google Drive) to auto-sync checkpoints and status')
     args = ap.parse_args()
     cfg = json.load(open(args.cfg))
     run = cfg['run']; rdir = f'{M}/ckpt/{run}'; os.makedirs(rdir, exist_ok=True)
+    sync_dir = args.sync_dir or cfg.get('sync_dir')
+    if sync_dir:
+        os.makedirs(sync_dir, exist_ok=True)
+        # Auto-restore resume files from sync_dir when starting on a fresh local disk (e.g. Colab)
+        if not os.path.exists(f'{rdir}/last.pth') and os.path.exists(f'{sync_dir}/last.pth'):
+            for fn in ('last.pth', 'latest.pth', 'best.pth', 'best.json', 'eval.jsonl', 'train.jsonl'):
+                sp = f'{sync_dir}/{fn}'
+                if os.path.exists(sp):
+                    shutil.copy2(sp, f'{rdir}/{fn}')
+            print('restored checkpoints from sync-dir:', sync_dir, flush=True)
+    def sync_file(src_path, rel_name=None):
+        if not sync_dir or not os.path.exists(src_path):
+            return
+        dst = os.path.join(sync_dir, rel_name or os.path.basename(src_path))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = dst + '.tmp'
+        shutil.copy2(src_path, tmp)
+        os.replace(tmp, dst)
     json.dump(cfg, open(f'{rdir}/cfg.json', 'w'), indent=1)
+    sync_file(f'{rdir}/cfg.json')
     torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
     dev = torch.device('cuda')
     tr_files, kmap = load_index(cfg['train_sources'], cfg.get('kinds'), cfg.get('max_files'), split=cfg.get('split', 'train'))
@@ -174,6 +194,7 @@ def main():
         with open(tmp, 'w') as f:
             json.dump(payload, f, indent=2)
         os.replace(tmp, status_path)
+        sync_file(status_path)
     write_status('starting')
     t0 = time.time(); acc_n = 0; acc_c = 0; agg = {}; samples = 0
     model.train()
@@ -209,11 +230,15 @@ def main():
                     os.replace(ck + '.tmp', ck)
                     torch.save({'model': model.state_dict(), 'step': step, 'cfg': cfg}, latest_ck + '.tmp')
                     os.replace(latest_ck + '.tmp', latest_ck)
+                    sync_file(ck)
+                    sync_file(latest_ck)
+                    sync_file(f'{rdir}/train.jsonl')
                     write_status('running')
                 if snap_every > 0 and (step % snap_every == 0 or step >= total):
                     sp = f'{snap_dir}/step_{step:06d}.pth'
                     torch.save({'model': model.state_dict(), 'step': step, 'cfg': cfg}, sp + '.tmp')
                     os.replace(sp + '.tmp', sp)
+                    sync_file(sp, f'snapshots/step_{step:06d}.pth')
                 if step % cfg.get('eval_every', 10000) == 0 or step >= total:
                     vdl = DataLoader(vds, batch_size=1024, num_workers=3, collate_fn=collate)
                     res = evaluate(cmodel, vdl, dev, cfg, cfg.get('eval_batches', 150))
@@ -221,12 +246,15 @@ def main():
                     print('EVAL', json.dumps(res), flush=True)
                     for k, v in res.items(): tb.add_scalar(f'val/{k}', v, step)
                     with open(f'{rdir}/eval.jsonl', 'a') as f: f.write(json.dumps(res) + '\n')
+                    sync_file(f'{rdir}/eval.jsonl')
                     last_eval = res
                     if res['acc_all'] > best['acc_all']:
                         best = res
                         torch.save({'model': model.state_dict(), 'step': step, 'cfg': cfg}, f'{rdir}/best.pth.tmp')
                         os.replace(f'{rdir}/best.pth.tmp', f'{rdir}/best.pth')
                         json.dump(best, open(f'{rdir}/best.json', 'w'))
+                        sync_file(f'{rdir}/best.pth')
+                        sync_file(f'{rdir}/best.json')
                     write_status('running')
                     limits = cfg.get('val_loss_limits', {})
                     exceeded = {k: res.get(k) for k, limit in limits.items()
