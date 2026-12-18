@@ -6,10 +6,15 @@ import sys, os, io, json, gzip, tarfile, multiprocessing as mp, time, shutil
 import zstandard as zstd
 
 import random
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_ENGINE_DIR = os.path.join(_REPO_ROOT, 'engine')
+if _ENGINE_DIR not in sys.path:
+    sys.path.insert(0, _ENGINE_DIR)
+M = os.environ.get('MJ_ROOT', '/root/gpufree-data/mj')
 KEEP_HANCHAN = float(os.environ.get('KEEP_HANCHAN', '1'))
-RAW = '/root/gpufree-data/mj/data/raw'
-OUT = os.environ.get('PREP_OUT', '/root/gpufree-data/mj/data/games')
-IDX = os.environ.get('PREP_IDX', '/root/gpufree-data/mj/data/index')
+RAW = os.environ.get('PREP_RAW', f'{M}/data/raw')
+OUT = os.environ.get('PREP_OUT', f'{M}/data/games')
+IDX = os.environ.get('PREP_IDX', f'{M}/data/index')
 ONLY_KIND = os.environ.get('PREP_KIND')
 MIN_FREE = float(os.environ.get('MIN_FREE_GB', '10')) * 1024**3
 
@@ -249,14 +254,53 @@ def process(tarname):
             n += 1
             if n % 5000 == 0:
                 print(time.strftime('%H:%M:%S'), src, 'written', n, 'elapsed', round(time.time()-t0), flush=True)
-    import subprocess
-    r = subprocess.run(['/root/gpufree-data/mj/tools/validate_logs', f'{OUT}/{src}'], capture_output=True, text=True,
-                       env={**os.environ, 'LD_LIBRARY_PATH': '/root/gpufree-data/mj/env/py/lib', 'RAYON_NUM_THREADS': '2'})
-    if r.returncode != 0:
-        raise RuntimeError(f'Validator failed ({r.returncode}): {r.stderr[-2000:]}')
-    bad = [l.split()[3] for l in r.stdout.splitlines() if l.startswith('error in log')]
-    open(f'{IDX}/{src}.bad', 'w').write('\n'.join(bad) + '\n')
-    open(f'{IDX}/{src}.valerr', 'w').write(r.stdout[-2000000:])
+            max_games = int(os.environ.get('MAX_GAMES', '0'))
+            if max_games > 0 and n >= max_games:
+                print(time.strftime('%H:%M:%S'), src, 'reached MAX_GAMES', max_games, flush=True)
+                break
+    validator = os.environ.get('PREP_VALIDATOR', f'{M}/tools/validate_logs')
+    skip_val = os.environ.get('SKIP_VALIDATE', '0') == '1'
+    if skip_val:
+        bad = []
+        valerr = 'Validation skipped via SKIP_VALIDATE=1\n'
+    elif os.path.isfile(validator) and os.access(validator, os.X_OK):
+        import subprocess
+        r = subprocess.run([validator, f'{OUT}/{src}'], capture_output=True, text=True,
+                           env={**os.environ, 'LD_LIBRARY_PATH': f'{M}/env/py/lib:' + os.environ.get('LD_LIBRARY_PATH', ''),
+                                'RAYON_NUM_THREADS': os.environ.get('RAYON_NUM_THREADS', '2')})
+        if r.returncode != 0:
+            raise RuntimeError(f'Validator failed ({r.returncode}): {r.stderr[-2000:]}')
+        bad = [l.split()[3] for l in r.stdout.splitlines() if l.startswith('error in log')]
+        valerr = r.stdout[-2000000:]
+    else:
+        # Fallback: validate via libriichi GameplayLoader directly in Python
+        from libriichi.dataset import GameplayLoader
+        import glob as _glob
+        loader = GameplayLoader(6)
+        all_gz = sorted(_glob.glob(f'{OUT}/{src}/*/*.json.gz'))
+        bad = []
+        err_lines = []
+        batch_sz = 32
+        for bi in range(0, len(all_gz), batch_sz):
+            chunk = all_gz[bi:bi + batch_sz]
+            try:
+                res = loader.load_gz_log_files(chunk)
+                if len(res) != len(chunk):
+                    raise ValueError('unexpected loader output count')
+            except Exception:
+                for fp in chunk:
+                    try:
+                        res = loader.load_gz_log_files([fp])
+                        if len(res) != 1:
+                            raise ValueError('unexpected loader output count')
+                    except Exception as ex:
+                        bad.append(fp)
+                        err_lines.append(f'error in log {fp}: {ex}')
+            if (bi // batch_sz) % 200 == 0 and bi > 0:
+                print(time.strftime('%H:%M:%S'), src, 'validated', bi, '/', len(all_gz), 'bad', len(bad), flush=True)
+        valerr = '\n'.join(err_lines)[-2000000:]
+    open(f'{IDX}/{src}.bad', 'w').write('\n'.join(bad) + ('\n' if bad else ''))
+    open(f'{IDX}/{src}.valerr', 'w').write(valerr)
     stats['invalid'] = len(bad)
     stats['written'] = n
     stats['valid'] = n - len(bad)

@@ -4,12 +4,14 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, '/root/gpufree-data/mj/code')
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.dirname(_THIS_DIR)
+M = os.environ.get('MJ_ROOT', '/root/gpufree-data/mj')
+sys.path.insert(0, _THIS_DIR)
+sys.path.insert(0, os.path.join(_REPO_ROOT, 'engine'))
+sys.path.insert(0, f'{M}/code')
 from model import TileTransformer, param_count
 from data import GameDataset, collate
-
-M = '/root/gpufree-data/mj'
 
 import zlib
 def is_val(f):
